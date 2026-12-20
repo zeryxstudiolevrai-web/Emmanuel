@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: signed-release
@@ -109,3 +110,4 @@ jobs:
           git add docs/updates/stable.json docs/updates/stable.json.sig
           git commit -m "Publish signed update manifest for $version"
           git push origin main
+          gh workflow run pages.yml --ref main
