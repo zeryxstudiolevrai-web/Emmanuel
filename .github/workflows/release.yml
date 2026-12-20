@@ -1,0 +1,110 @@
+name: Build and publish Windows update
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: signed-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Validate release signing configuration
+        shell: pwsh
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if ($env:UPDATE_PUBLIC_KEY.Trim() -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "Set the repository variable UPDATE_PUBLIC_KEY to the 32-byte public key in hexadecimal."
+          }
+          if ($env:UPDATE_SIGNING_KEY.Trim() -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "Set the UPDATE_SIGNING_KEY Actions secret to the 32-byte private seed in hexadecimal."
+          }
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build signed-update client
+        shell: pwsh
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: cargo build --release --locked --bin emmanuel --bin emmanuel-update-helper --bin sign_update
+
+      - name: Package and sign update
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "Release tag must use vMAJOR.MINOR.PATCH, for example v0.1.1."
+          }
+          $version = $tag.Substring(1)
+          $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $packageMetadata = $metadata.packages | Where-Object { $_.name -eq "emmanuel" }
+          if ($packageMetadata.version -ne $version) {
+            throw "Release tag $tag must match Cargo.toml version $($packageMetadata.version)."
+          }
+          git fetch origin main
+          git cat-file -e "origin/main:docs/updates/stable.json" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $publishedManifest = git show "origin/main:docs/updates/stable.json" | ConvertFrom-Json
+            if ([Version]::Parse($version) -le [Version]::Parse($publishedManifest.version)) {
+              throw "Release $version is not newer than the already published version $($publishedManifest.version)."
+            }
+          }
+          $stage = Join-Path $env:RUNNER_TEMP "emmanuel-package"
+          $dist = Join-Path $env:RUNNER_TEMP "emmanuel-dist"
+          New-Item -ItemType Directory -Force $stage, $dist | Out-Null
+          Copy-Item "target\release\emmanuel.exe" $stage
+          Copy-Item "target\release\emmanuel-update-helper.exe" $stage
+          [IO.File]::WriteAllText((Join-Path $stage "version.txt"), $version, [Text.UTF8Encoding]::new($false))
+
+          $zip = Join-Path $dist "Emmanuel-windows-x64.zip"
+          $package = Join-Path $dist "Emmanuel-windows-x64.emm"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+          Move-Item $zip $package
+
+          $packageSignature = "$package.sig"
+          cargo run --quiet --release --bin sign_update -- $package $packageSignature
+          $sha256 = (Get-FileHash $package -Algorithm SHA256).Hash.ToLowerInvariant()
+          $downloadUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/Emmanuel-windows-x64.emm"
+          $manifest = [ordered]@{
+            version = $version
+            url = $downloadUrl
+            sha256 = $sha256
+            notes = "Mise a jour Emmanuel $version."
+          } | ConvertTo-Json -Compress
+          $manifestPath = Join-Path $dist "stable.json"
+          [IO.File]::WriteAllText($manifestPath, $manifest, [Text.UTF8Encoding]::new($false))
+          $manifestSignature = Join-Path $dist "stable.json.sig"
+          cargo run --quiet --release --bin sign_update -- $manifestPath $manifestSignature
+
+          gh release create $tag $package $packageSignature --title "Emmanuel $version" --notes "Mise a jour Windows signee."
+
+          git switch main
+          Copy-Item $manifestPath "docs\updates\stable.json" -Force
+          Copy-Item $manifestSignature "docs\updates\stable.json.sig" -Force
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/updates/stable.json docs/updates/stable.json.sig
+          git commit -m "Publish signed update manifest for $version"
+          git push origin main

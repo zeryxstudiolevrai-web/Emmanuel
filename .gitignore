@@ -1,0 +1,6 @@
+/target
+/data/*
+!/data/.gitkeep
+/dist/
+*.emm
+update-signing-key.hex
