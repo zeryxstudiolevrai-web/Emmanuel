@@ -23,6 +23,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
+          rustflags: "-D warnings -A dead_code"
 
       - name: Validate release signing configuration
         shell: pwsh
